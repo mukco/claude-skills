@@ -84,6 +84,9 @@ Ruby MCP server development using the `mcp` gem. Tools, prompts, resources, tran
 #### `sync`
 Pulls the latest from this repo and installs into `~/.claude/`. Detects the repo location across Arch Linux and macOS, runs `git pull`, rsyncs skills, and merges the CLAUDE.md block. Machine-specific CLAUDE.md content outside the markers is never touched.
 
+#### `nvim`
+Opens code locations in the running Neovim instead of describing them: "show me" sends one location or a quickfix list of call sites through `nv`, which jumps the workspace's Neovim and focuses its herdr pane. Needs the `nv` setup from the `mukco/nvim` repo (`claude/setup.sh`).
+
 ---
 
 ## Installation
