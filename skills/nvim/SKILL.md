@@ -1,6 +1,6 @@
 ---
 name: nvim
-description: Open code locations in the user's running Neovim (via the `nv` command) instead of describing them or linking GitHub. Use when the user says "show me", "open it", "open in nvim/vim/my editor", "take me there", "jump to", "put these in quickfix", or otherwise asks to look at code you referenced.
+description: Open code locations in the user's running Neovim (via the `nv` command) instead of describing them or linking GitHub. Use when the user says "show me", "open it", "open in nvim/vim/my editor", "take me there", "jump to", "put these in quickfix", or otherwise asks to look at code you referenced. Also use when the user asks to set up or install nvim / Neovim click-to-open.
 ---
 
 # Show code in the user's Neovim
@@ -8,7 +8,27 @@ description: Open code locations in the user's running Neovim (via the `nv` comm
 The user reads code in Neovim, in a Herdr pane beside this one. `nv` sends
 locations to that Neovim over its socket and focuses its pane, so they land
 in their real editor with LSP and can keep navigating. If no Neovim is
-running in the workspace, `nv` starts one in a split.
+running in the workspace, `nv` starts one in a split. In herdr, Ctrl+click on
+a `file://` link in Claude's output does the same.
+
+## Setup (once per machine)
+
+If `command -v nv` finds nothing, or the user asks to set this up:
+
+1. Ask where they keep git checkouts (e.g. `~/code`,
+   `~/Documents/tilt-dev/apps`), so GitHub links resolve to local files.
+2. Run `sh <this skill's folder>/scripts/setup.sh <dir> [<dir> ...]`.
+3. Tell them to restart Claude Code and any running Neovim. Ctrl+click needs
+   herdr (https://herdr.dev); without it `nv` still works and opens Neovim in
+   the current terminal.
+
+The script links `nv` into `~/.local/bin`, a Neovim hook into
+`~/.config/nvim/plugin/`, and the herdr plugin; appends the link rule
+(`scripts/link-rule.md`) to `~/.claude/CLAUDE.md`; and sets
+`FORCE_HYPERLINK=1` in `~/.claude/settings.json`. Re-running is safe. Repo
+directories live in `~/.config/nv/repo-dirs`, one per line.
+
+## Using it
 
 ```bash
 nv path/to/file.ts:142            # one location: opens it, cursor on the line
@@ -32,9 +52,7 @@ Rules:
   then callers in flow order).
 - When you list code locations in prose, write them as markdown `file://`
   links (see ~/.claude/CLAUDE.md) so the user can Ctrl+click them.
-- If `nv` errors with "no local checkout", the GitHub repo isn't cloned where
-  it looked (current git root or `~/code/<repo>`); tell the user rather than
-  falling back to a browser link.
-
-Implementation lives in the `mukco/nvim` repo: `~/.config/nvim/bin/nv` (linked to `~/.local/bin/nv` by its `claude/setup.sh`) and
-`~/.config/nvim/lua/config/remote_open.lua`.
+- If `nv` errors with "no local checkout", the GitHub repo isn't cloned in
+  the current git root or any directory in `~/.config/nv/repo-dirs`; tell the
+  user (and offer to add their directory there) rather than falling back to a
+  browser link.

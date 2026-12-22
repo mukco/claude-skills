@@ -1,0 +1,24 @@
+id = "mukco.nvim-open"
+name = "Open in Neovim"
+version = "0.1.0"
+min_herdr_version = "0.9.0"
+description = "Ctrl+click GitHub blob links to open the local file in this workspace's Neovim"
+platforms = ["linux", "macos"]
+
+[[actions]]
+id = "open"
+title = "Open link in Neovim"
+contexts = ["pane"]
+command = ["./open.sh"]
+
+[[link_handlers]]
+id = "github-blob"
+title = "Open in Neovim"
+pattern = "^https://github\\.com/[^/]+/[^/]+/blob/"
+action = "open"
+
+[[link_handlers]]
+id = "file"
+title = "Open in Neovim"
+pattern = "^file://"
+action = "open"

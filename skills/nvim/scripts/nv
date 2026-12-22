@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""Open file locations in this Herdr workspace's Neovim and focus it.
+
+  nv src/app.ts:142            jump to a line (col optional: path:line:col)
+  nv a.ts:3 "b.ts:9 caller"    several locations -> quickfix list (text after a space is the note)
+  nv https://github.com/o/r/blob/main/src/app.ts#L142
+                               GitHub blob links map to the local checkout
+  nv -                         read locations from stdin, one per line
+
+If no Neovim is listening in this workspace, one is started in a pane split
+to the right. Outside Herdr it just runs nvim. See remote_open.lua.
+
+GitHub links resolve against the current git checkout, then <dir>/<repo> for
+each directory listed in ~/.config/nv/repo-dirs (one per line; default ~/code).
+"""
+
+import argparse
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+HERDR = os.environ.get("HERDR_BIN_PATH", "herdr")
+REPO_DIRS_FILE = Path.home() / ".config" / "nv" / "repo-dirs"
+
+LOCATION = re.compile(r"^(?P<path>.+?)(?::(?P<line>\d+))?(?::(?P<col>\d+))?:?(?:\s+(?P<text>.*))?$")
+# Fragment on GitHub and file:// links: #L15, #L15C3, #L15-L20 (range end ignored).
+LINE_FRAGMENT = r"L(?P<line>\d+)(?:C(?P<col>\d+))?(?:-L\d+(?:C\d+)?)?"
+GITHUB_BLOB = re.compile(
+    r"^https://github\.com/(?P<owner>[^/]+)/(?P<repo>[^/]+)/blob/(?P<rest>[^#?]+)(?:\?[^#]*)?(?:#" + LINE_FRAGMENT + r")?$"
+)
+
+
+def die(message):
+    print(f"nv: {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+def git_root(path):
+    result = subprocess.run(["git", "-C", str(path), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    return Path(result.stdout.strip()) if result.returncode == 0 else None
+
+
+def remote_matches(root, owner, repo):
+    remotes = subprocess.run(["git", "-C", str(root), "remote", "-v"], capture_output=True, text=True).stdout
+    return re.search(rf"[:/]{re.escape(owner)}/{re.escape(repo)}(\.git)?\s", remotes, re.IGNORECASE) is not None
+
+
+def repo_dirs():
+    if not REPO_DIRS_FILE.exists():
+        return [Path.home() / "code"]
+    lines = REPO_DIRS_FILE.read_text().splitlines()
+    return [Path(line.strip()).expanduser() for line in lines if line.strip() and not line.startswith("#")]
+
+
+def from_github(match, cwd):
+    owner, repo = match["owner"], match["repo"]
+    roots = [git_root(cwd)] + [d / repo for d in repo_dirs()]
+    roots = [r for r in roots if r and r.is_dir() and remote_matches(r, owner, repo)]
+    if not roots:
+        looked = ", ".join(str(d / repo) for d in repo_dirs())
+        die(f"no local checkout of {owner}/{repo} (looked in {cwd}, {looked})")
+    # Branch names can contain slashes, so find where the ref ends by trying
+    # each split until the remainder exists in the checkout.
+    segments = match["rest"].split("/")
+    for root in roots:
+        for i in range(1, len(segments)):
+            candidate = root.joinpath(*segments[i:])
+            if candidate.exists():
+                return item(candidate, match["line"], match["col"])
+    die(f"{'/'.join(segments[1:])} not found in local checkout of {owner}/{repo}")
+
+
+def item(path, line=None, col=None, text=None):
+    entry = {"filename": str(path)}
+    if line:
+        entry["lnum"] = int(line)
+    if col:
+        entry["col"] = int(col)
+    if text:
+        entry["text"] = text
+    return entry
+
+
+def parse(arg, cwd):
+    arg = arg.strip()
+    github = GITHUB_BLOB.match(arg)
+    if github:
+        return from_github(github, cwd)
+    if arg.startswith("file://"):
+        # Markdown links Claude Code renders as OSC 8 hyperlinks, e.g.
+        # file:///abs/path.ts#L15, percent-encoded like any URL.
+        url = urlsplit(arg)
+        fragment = re.fullmatch(LINE_FRAGMENT, url.fragment)
+        path = Path(unquote(url.path))
+        if not path.exists():
+            die(f"no such file: {path}")
+        return item(path.resolve(), fragment and fragment["line"], fragment and fragment["col"])
+    match = LOCATION.match(arg)
+    path = Path(match["path"]).expanduser()
+    path = path if path.is_absolute() else cwd / path
+    if not path.exists():
+        die(f"no such file: {path}")
+    return item(path.resolve(), match["line"], match["col"], match["text"])
+
+
+def herdr_request(method, params):
+    with socket.socket(socket.AF_UNIX) as conn:
+        conn.connect(os.environ["HERDR_SOCKET_PATH"])
+        conn.sendall((json.dumps({"id": "nv", "method": method, "params": params}) + "\n").encode())
+        response = b""
+        while not response.endswith(b"\n"):
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            response += chunk
+    return json.loads(response)
+
+
+def socket_path():
+    return f"/tmp/nvim-herdr-{os.environ.get('USER', 'user')}-{os.environ['HERDR_WORKSPACE_ID']}.sock"
+
+
+def alive(sock):
+    if not os.path.exists(sock):
+        return False
+    try:
+        with socket.socket(socket.AF_UNIX) as conn:
+            conn.connect(sock)
+        return True
+    except OSError:
+        return False
+
+
+def start_nvim(sock, cwd):
+    split = subprocess.run(
+        [HERDR, "pane", "split", "--current", "--direction", "right", "--cwd", str(cwd), "--no-focus"],
+        capture_output=True, text=True, check=True,
+    )
+    pane = json.loads(split.stdout)["result"]["pane"]["pane_id"]
+    subprocess.run([HERDR, "pane", "run", pane, "nvim"], capture_output=True, check=True)
+    # Neovim's config can take a moment to load before the hook starts the server.
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        if alive(sock):
+            return
+        time.sleep(0.2)
+    die(f"started nvim in pane {pane} but it never listened on {sock}")
+
+
+def send(sock, items):
+    payload = json.dumps(items).replace("'", "''")
+    expr = f"""luaeval('require("nv_remote_open").open(vim.json.decode(_A))', '{payload}')"""
+    result = subprocess.run(["nvim", "--server", sock, "--remote-expr", expr], capture_output=True, text=True)
+    if result.returncode != 0:
+        die(result.stderr.strip() or "nvim rejected the request")
+    return result.stdout.strip()
+
+
+def run_locally(items):
+    # Outside Herdr there is no pane to drive, so take over this terminal.
+    if len(items) == 1:
+        target = items[0]
+        os.execvp("nvim", ["nvim", f"+{target.get('lnum', 1)}", target["filename"]])
+    lines = [f"{i['filename']}:{i.get('lnum', 1)}:{i.get('col', 1)}: {i.get('text', '')}" for i in items]
+    qf = Path(os.environ.get("TMPDIR", "/tmp")) / "nv-quickfix.txt"
+    qf.write_text("\n".join(lines) + "\n")
+    os.execvp("nvim", ["nvim", "-q", str(qf), "+copen"])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("locations", nargs="+", help="path[:line[:col]] [note], a GitHub blob URL, or - for stdin")
+    parser.add_argument("--no-focus", action="store_true", help="open without switching to the nvim pane")
+    parser.add_argument("--cwd", type=Path, default=Path.cwd(), help="resolve relative paths from here")
+    args = parser.parse_args()
+
+    raw = []
+    for location in args.locations:
+        raw.extend(line for line in sys.stdin.read().splitlines() if line.strip()) if location == "-" else raw.append(location)
+    items = [parse(location, args.cwd) for location in raw]
+    if not items:
+        die("no locations given")
+
+    if not os.environ.get("HERDR_WORKSPACE_ID"):
+        run_locally(items)
+
+    sock = socket_path()
+    if not alive(sock):
+        start_nvim(sock, git_root(Path(items[0]["filename"]).parent) or args.cwd)
+    pane = send(sock, items)
+    if pane and not args.no_focus:
+        herdr_request("pane.focus", {"pane_id": pane})
+
+
+if __name__ == "__main__":
+    main()
